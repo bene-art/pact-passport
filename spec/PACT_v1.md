@@ -1,10 +1,10 @@
 # PACT v1 Specification
 
 **Protocol for Agent Capability and Trust**
-Version: 1.4.0-draft
-Date: 2026-06-18
+Version: 1.5.0-draft
+Date: 2026-12-22
 
-> **Reading this spec.** Sections 1–11 describe the v1.0.0-draft baseline (PACT reference implementation v0.1.4). Section 12 documents the wire-affecting changes introduced in reference implementation versions v0.2.0 through v0.5.3 and **supersedes the §1–§11 sections it references**. Section 14 documents the v1.2 additions introduced in reference implementation v0.6 (V-tier visa machinery, per-link `parent_cap_id`, cancelled-receipt emission). Section 16 documents the v1.3 chain-walk additions introduced in reference implementation v0.7 (per-link `action_at_step` + `caveats_at_step`, closing Bug 9 rogue-delegator forgery). Section 18 documents the v1.4 additions introduced in reference implementation v0.8 (domain-separated holder_proof closing Bug 11 / P_BIND, structured audit_context, normative error taxonomy, three-tier policy profiles, key-rotation overlap windows). Section 20 is a new normative Security Considerations section informed by the Stage 2 pre-registered methodology (D4, D5) and machine-checked formal verification (D2 / Tamarin Run 3). §14, §16, and §18 **supersede/extend §12 where they overlap**. An implementation matching only §1–§11 is **not** compatible with current PACT peers; matching §1–§11 *as amended by* §12, §14, §16, *and §18* is. Changelogs in §13 (v1.0→v1.1), §15 (v1.1→v1.2), §17 (v1.2→v1.3), and §19 (v1.3→v1.4).
+> **Reading this spec.** Sections 1–11 describe the v1.0.0-draft baseline (PACT reference implementation v0.1.4). Section 12 documents the wire-affecting changes introduced in reference implementation versions v0.2.0 through v0.5.3 and **supersedes the §1–§11 sections it references**. Section 14 documents the v1.2 additions introduced in reference implementation v0.6 (V-tier visa machinery, per-link `parent_cap_id`, cancelled-receipt emission). Section 16 documents the v1.3 chain-walk additions introduced in reference implementation v0.7 (per-link `action_at_step` + `caveats_at_step`, closing Bug 9 rogue-delegator forgery). Section 18 documents the v1.4 additions introduced in reference implementation v0.8 (domain-separated holder_proof closing Bug 11 / P_BIND, structured audit_context, normative error taxonomy, three-tier policy profiles, key-rotation overlap windows). Section 21 documents the v1.5 security fix introduced in reference implementation v0.9 (delegation chains anchored to an issued root; links sign the child's cap_id and holder; closes Bug 12, capability forgery by self-delegation). Section 20 is a new normative Security Considerations section informed by the Stage 2 pre-registered methodology (D4, D5) and machine-checked formal verification (D2 / Tamarin Run 3). §14, §16, and §18 **supersede/extend §12 where they overlap**. An implementation matching only §1–§11 is **not** compatible with current PACT peers; matching §1–§11 *as amended by* §12, §14, §16, *and §18* is. Changelogs in §13 (v1.0→v1.1), §15 (v1.1→v1.2), §17 (v1.2→v1.3), and §19 (v1.3→v1.4).
 
 ---
 
@@ -1311,3 +1311,53 @@ This checklist is informative. Implementations claiming v1.4 conformance SHOULD 
 * [ ] All 12 catalogued attack scenarios (§18.8 / `spec/attacks/attacks.json`) produce the predicted fault codes when run against the implementation.
 
 Formal verification status: Tamarin Run 3 verifies the v1.4 design under the Dolev-Yao + perfect-cryptography assumptions. The implementation hardening checklist above bridges from the formal proof to the deployed code.
+
+---
+
+## 21. v1.5 amendments (closes Bug 12: capability forgery by self-delegation)
+
+Section 21 is normative for v1.5 and is tracked by reference implementation **v0.9**. Where §21 conflicts with §5.4, §12.6, §14.8 or §16, §21 is authoritative.
+
+**The defect.** Through v1.4, chain verification (§16.2) compared delegation links only with each other and with the leaf token. Nothing required the first link to start at a root capability the issuer had signed, and links did not sign which capability they created or who received it. The root issuer's signature was checked only on root tokens. A peer whose key the verifier knew — with default trust-on-first-use (§12.2), any stranger presenting its own `identity_doc` — could therefore forge a complete delegated capability, for any action and with no caveats, signed only with its own key, inside a `cap_envelope`, and the issuer would honour it. The same gap let a legitimate holder widen the root's action or drop its caveats at the first delegation step, and let any delegator re-parent or splice chains. Found 2026-12-22 during calibration of an independent conformance harness. The formal model (`pact_core_v0_8.spthy`) did not exhibit the defect because its verifier consults ground-truth capability facts and its link signs the child's cap_id and holder; the reference implementation did neither. §21 brings the wire format and verifier into line with the model.
+
+### 21.1 `DelegationLink` v1.5 fields
+
+Each link MUST carry, in addition to the v1.3 fields, `child_cap_id` (the cap_id of the capability created at this step) and `holder_at_step` (the agent_id it was delegated to). The link signature MUST be over the canonical JSON of:
+
+```
+{
+  "parent_cap_id":   "<cap_id of the capability being attenuated>",
+  "child_cap_id":    "<cap_id of the capability created at this step>",
+  "holder_at_step":  "<agent_id of the new holder>",
+  "action_at_step":  "<action>",
+  "caveats_at_step": [ { "restrict": "...", "value": ... }, ... ]
+}
+```
+
+### 21.2 Root anchoring and chain walk
+
+A verifier MUST reject a delegated capability (non-empty `delegation_chain`) unless all of the following hold:
+
+1. **Anchor.** The first link's `parent_cap_id` names a root capability (no `delegation_chain`, no `parent`) that the verifying issuer issued and still holds, whose signature verifies against the issuer's key, whose `issuer` equals the delegated token's `issuer`, that is not revoked, and that is not a visa (visas are non-delegable, §14.2). A verifier that cannot locate such a root MUST reject; it MUST NOT accept a root supplied only by the presenter.
+2. **Walk.** Starting from the root as the current capability, for each link in order: `parent_cap_id` MUST equal the current capability's cap_id; `from` MUST equal the current capability's holder; the signature MUST verify over the §21.1 payload with `from`'s key; `action_at_step` MUST equal the root's action; `caveats_at_step` MUST be a superset of the current caveats (the root's caveats at the first step). The link's `child_cap_id`, `holder_at_step` and `caveats_at_step` then become the current capability.
+3. **Leaf.** The token's `cap_id`, `holder`, `parent`, `action` and caveats MUST equal the last link's `child_cap_id`, `holder_at_step`, `parent_cap_id`, `action_at_step` and `caveats_at_step`.
+4. **Revocation.** Revoking a root invalidates every capability delegated from it (follows from rule 1).
+
+### 21.3 Migration
+
+There is no safe fallback: a link without the v1.5 fields cannot be anchored or walked. v1.5 verifiers MUST reject any delegation link lacking `child_cap_id` or `holder_at_step`, and any link lacking the v1.3 fields (closing the §16.3 window early). Delegated capabilities minted before v1.5 must be re-delegated from their roots. Root capabilities are unchanged.
+
+### 21.4 Threat-model note
+
+§21 does not change the §16.4 boundaries (root key compromise; a holder colluding with its delegator). It also does not make `max_invocations` a shared budget across sibling delegations: each delegated capability's count is tracked under its own cap_id. That is a separate, known limitation.
+
+---
+
+## 22. Changes from v1.4.0-draft to v1.5.0-draft
+
+| § | Change | Wire-affecting? | Reference impl version |
+|---|---|---|---|
+| §21.1 | Delegation links gain `child_cap_id` and `holder_at_step`; link signature covers them. | Yes (breaking for delegated caps) | v0.9 |
+| §21.2 | Verifiers anchor every delegated capability to a root they issued, and walk parent → child → holder from it. Closes Bug 12. | Yes (stricter verification) | v0.9 |
+| §21.3 | Links lacking v1.5 or v1.3 fields are rejected; no migration window. | Yes | v0.9 |
+

@@ -9,6 +9,8 @@
 
 Self-certifying identity, holder-bound capabilities, structured audit context, and bilaterally-signed receipts for agent-to-agent systems. Three message types — REQ, RES, RES_CHUNK (with `INITIATOR_ACK` as a fourth in v0.8.2). Everything else is built at the edges.
 
+> **Security: upgrade to v0.9.0.** Versions up to 0.8.2 let a peer with no grant forge a delegated capability that the issuer accepted (Bug 12; see `CHANGELOG.md` and spec §21). v0.9.0 anchors every delegation chain to a root the issuer signed. Delegated capabilities minted by older versions must be re-delegated.
+
 > **Status: v0.8.0 — pre-registered at `v0.8.0-pre-registration`** (commit `f29b56c`). Spec v1.3.0-draft → v1.4.0-draft (§18 amendments + §19 changelog + §20 Security Considerations). Domain-separated signing closes Bug 11 (P_BIND falsification): Tamarin 8/9 → 9/9 lemmas verified. Library modules `audit.py` + `policy.py` ship in v0.8.0; dispatch-pipeline plumbing of audit enforcement + fault taxonomy ships in v0.8.1 / v0.8.2 (each with its own pre-registration tag and confirmatory run).
 >
 > - **Closes Bug 11 (P_BIND).** `holder_proof` now signs `{domain:"pact/hp/v1", req_id, cap_id, to_agent}` instead of `req_id` alone; visa-use signs `{domain:"pact/visa/v1", nonce}`. v0.7 forms accepted with `DeprecationWarning` during the spec §18.7 90-day migration window.

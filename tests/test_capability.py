@@ -1,6 +1,5 @@
 """Tests for capability module."""
 
-import warnings
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -122,7 +121,7 @@ def test_delegation_link_legacy_format_loads_without_parent_cap_id():
 
 def _build_two_hop_chain():
     """Helper: build a depth-2 cap. Alice → Bob → Carol.
-    Returns (alice_pub, bob_id, carol_id, child_cap, known_keys)."""
+    Returns (alice_pub, carol_id, child_cap, known_keys, root)."""
     alice_priv, alice_pub = crypto.generate_keypair()
     bob_priv, bob_pub = crypto.generate_keypair()
     carol_priv, carol_pub = crypto.generate_keypair()
@@ -139,7 +138,7 @@ def _build_two_hop_chain():
         additional_caveats=[],
     )
     known_keys = {alice_id: alice_pub, bob_id: bob_pub, carol_id: carol_pub}
-    return alice_pub, carol_id, child, known_keys
+    return alice_pub, carol_id, child, known_keys, root
 
 
 def _build_legacy_two_hop_chain():
@@ -184,29 +183,18 @@ def _build_legacy_two_hop_chain():
     legacy_child.signature = b64.b64encode(outer_sig).decode("ascii")
 
     known_keys = {alice_id: alice_pub, bob_id: bob_pub, carol_id: carol_pub}
-    return alice_pub, carol_id, legacy_child, known_keys
+    return alice_pub, carol_id, legacy_child, known_keys, root
 
 
-def test_pre_v0_6_chain_format_emits_deprecation_warning():
-    """A genuine pre-v0.6 chain (no parent_cap_id field; outer signature
-    over the legacy signable_dict) verifies at K=2 and triggers a
-    DeprecationWarning. This is the v0.6 → v0.7 migration signal."""
-    alice_pub, carol_id, legacy_child, known_keys = _build_legacy_two_hop_chain()
+def test_pre_v0_6_chain_format_rejected_by_v1_5_verifier():
+    """A pre-v0.6 chain (no parent_cap_id) was accepted with a
+    DeprecationWarning through v0.8. v1.5 (Bug 12) rejects any link
+    lacking the v1.5 fields: there is no safe fallback."""
+    alice_pub, carol_id, legacy_child, known_keys, root = _build_legacy_two_hop_chain()
     assert legacy_child.delegation_chain[0].parent_cap_id is None
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = verify_capability(legacy_child, carol_id, alice_pub, known_keys)
-    assert result.valid, f"legacy K=2 chain should verify: {result.reason}"
-    deprecation_warnings = [
-        w for w in caught
-        if issubclass(w.category, DeprecationWarning)
-        and "parent_cap_id" in str(w.message)
-    ]
-    assert deprecation_warnings, (
-        f"expected DeprecationWarning for pre-v0.6 chain format; "
-        f"caught={[str(w.message) for w in caught]}"
-    )
+    result = verify_capability(legacy_child, carol_id, alice_pub, known_keys, root=root)
+    assert not result.valid
+    assert "v1.5" in result.reason, result.reason
 
 
 def test_mutated_parent_cap_id_invalidates_chain():
@@ -217,11 +205,11 @@ def test_mutated_parent_cap_id_invalidates_chain():
     before chain-link verification even runs. Either rejection reason
     is acceptable — the property under test is that the chain does
     NOT verify."""
-    alice_pub, carol_id, child, known_keys = _build_two_hop_chain()
+    alice_pub, carol_id, child, known_keys, root = _build_two_hop_chain()
     mutated_dict = child.to_dict()
     mutated_dict["delegation_chain"][0]["parent_cap_id"] = "tampered-cap-id"
     mutated = CapabilityToken.from_dict(mutated_dict)
-    result = verify_capability(mutated, carol_id, alice_pub, known_keys)
+    result = verify_capability(mutated, carol_id, alice_pub, known_keys, root=root)
     assert not result.valid, "chain with tampered parent_cap_id must not verify"
     # The mutation breaks the outer delegator signature first (because
     # parent_cap_id is part of signable_dict). That's a stronger
@@ -260,7 +248,7 @@ def test_delegation_link_v1_3_round_trip():
 def test_v1_3_chain_rejects_final_token_action_mutation():
     """Mutating the final token's action without re-running attenuate()
     must be rejected by the v1.3 chain-walk's final-token check."""
-    alice_pub, carol_id, child, known_keys = _build_two_hop_chain()
+    alice_pub, carol_id, child, known_keys, root = _build_two_hop_chain()
     # Confirm chain carries v1.3 fields
     assert child.delegation_chain[0].action_at_step is not None
     assert child.delegation_chain[0].caveats_at_step is not None
@@ -269,7 +257,7 @@ def test_v1_3_chain_rejects_final_token_action_mutation():
     forged = copy.deepcopy(child)
     forged.action = "write_doc"  # mutate without re-signing the chain
 
-    result = verify_capability(forged, carol_id, alice_pub, known_keys)
+    result = verify_capability(forged, carol_id, alice_pub, known_keys, root=root)
     assert not result.valid, "mutated final action should be rejected"
     # Either the outer signature breaks first (action is in signable_dict)
     # or the v1.3 chain-walk catches it.
@@ -283,7 +271,7 @@ def test_v1_3_chain_rejects_final_token_caveat_stripping():
     """Stripping caveats from the final token without re-running
     attenuate() must be rejected by the v1.3 chain-walk's final-token
     consistency check."""
-    alice_pub, carol_id, child, known_keys = _build_two_hop_chain()
+    alice_pub, carol_id, child, known_keys, root = _build_two_hop_chain()
     # Add a parent caveat by re-attenuating with a real caveat first
     bob_pub_b64 = "fake"  # placeholder; not used
     # Build a fresh root with caveats to make stripping observable
@@ -311,7 +299,7 @@ def test_v1_3_chain_rejects_final_token_caveat_stripping():
     forged = copy.deepcopy(child)
     forged.caveats = []  # strip everything
 
-    result = verify_capability(forged, carol_id2, alice_pub2, known_keys2)
+    result = verify_capability(forged, carol_id2, alice_pub2, known_keys2, root=root)
     assert not result.valid, "stripped final caveats should be rejected"
     assert (
         "caveat" in result.reason.lower()
@@ -319,11 +307,10 @@ def test_v1_3_chain_rejects_final_token_caveat_stripping():
     ), f"unexpected rejection reason: {result.reason}"
 
 
-def test_v1_2_chain_format_emits_deprecation_warning_in_v1_3_verifier():
+def test_v1_2_chain_format_rejected_by_v1_5_verifier():
     """A v1.2-format chain (parent_cap_id present but no action_at_step /
-    caveats_at_step) verifies at K=2 under v1.3 with a
-    DeprecationWarning announcing the pre-v1.3 format. Bug 9 mitigation
-    cannot be enforced for such chains; v1.4 will reject them."""
+    caveats_at_step) verified at K=2 through v0.8 with a DeprecationWarning.
+    v1.5 (Bug 12) rejects it."""
     import base64 as b64
     import uuid
     from pact_passport._canonical import canonical_json
@@ -359,17 +346,7 @@ def test_v1_2_chain_format_emits_deprecation_warning_in_v1_3_verifier():
 
     known_keys = {alice_id: alice_pub, bob_id: bob_pub, carol_id: carol_pub}
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = verify_capability(v12_child, carol_id, alice_pub, known_keys)
+    result = verify_capability(v12_child, carol_id, alice_pub, known_keys, root=root)
+    assert not result.valid, "v1.2-format chains are rejected from v1.5 (Bug 12)"
+    assert "v1.5" in result.reason, result.reason
 
-    assert result.valid, f"v1.2 chain at K=2 should still verify: {result.reason}"
-    pre_v13_warnings = [
-        w for w in caught
-        if issubclass(w.category, DeprecationWarning)
-        and ("pre-v1.3" in str(w.message) or "action_at_step" in str(w.message))
-    ]
-    assert pre_v13_warnings, (
-        f"expected DeprecationWarning for pre-v1.3 chain format; "
-        f"caught={[str(w.message) for w in caught]}"
-    )

@@ -5,6 +5,46 @@ All notable changes to PACT Passport are recorded in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-12-22
+
+**Security fix (Bug 12, critical): capability forgery by self-delegation.** Upgrade all
+deployments that accept delegated capabilities. Breaking for delegated capabilities: links
+minted by earlier versions are rejected and must be re-delegated from their roots. Root
+capabilities and every other message are unchanged.
+
+### Security
+
+- Through 0.8.2, chain verification compared delegation links only with each other and
+  with the leaf token. Nothing required the chain to start at a root capability the issuer
+  had signed. With default settings, a stranger with no grant could send one REQ carrying
+  its own `identity_doc` and a self-made `cap_envelope` (a chain signed only with its own
+  key, for any action, with no caveats), and the issuer ran the handler. The same gap let a
+  holder widen the root's action or drop its caveats at the first delegation step, and let
+  any delegator re-parent or splice chains.
+- Fixed by spec v1.5 §21. Every delegated capability must be anchored to a root this agent
+  issued and still holds (signature checked, not revoked, not a visa). The verifier walks
+  parent → child → holder from that root. Links now also sign `child_cap_id` and
+  `holder_at_step`. Revoking a root now invalidates everything delegated from it.
+- Found 2026-12-22 while calibrating an independent conformance harness against 0.8.2. The
+  Tamarin model did not exhibit it: its verifier consults ground-truth capability facts,
+  and its links already sign the child's id and holder. The implementation had drifted
+  from the model. v0.9 realigns them.
+
+### Changed
+
+- `verify_capability(..., root=...)`: new keyword. Delegated tokens fail closed without it.
+- `DelegationLink`: new fields `child_cap_id` and `holder_at_step`, plus `signed_payload()`.
+- Links lacking the v1.5 or v1.3 fields are rejected. The v1.2/v1.3 migration
+  (DeprecationWarning) paths are removed.
+
+### Tests
+
+- New `tests/test_bug12_root_anchoring.py` covers: a stranger forging a capability end to
+  end; a first link not signed by the root holder; depth-1 widening of the action and
+  caveats; depth-2 re-parenting; splicing; revoked roots; and valid chains at depths 1–5.
+- Updated tests now pass the root to the verifier, and the two legacy-format tests now
+  assert rejection.
+
 ## [0.8.2] — 2026-06-20
 
 Closes the bilateral-receipt round-trip from spec §18.6 by adding a fourth

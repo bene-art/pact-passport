@@ -45,11 +45,11 @@ def test_three_agent_delegation(store):
     }
 
     # Child should be valid for Charlie
-    result = verify_capability(child_cap, charlie.agent_id, alice.public_key, known_keys)
+    result = verify_capability(child_cap, charlie.agent_id, alice.public_key, known_keys, root=root_cap)
     assert result.valid, f"Chain verification failed: {result.reason}"
 
     # Child should NOT be valid for Bob (wrong holder)
-    result_wrong = verify_capability(child_cap, bob.agent_id, alice.public_key, known_keys)
+    result_wrong = verify_capability(child_cap, bob.agent_id, alice.public_key, known_keys, root=root_cap)
     assert not result_wrong.valid
 
     # Alice's server processes Charlie's request

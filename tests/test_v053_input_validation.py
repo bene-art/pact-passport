@@ -102,7 +102,7 @@ def test_f2_verify_capability_rejects_malformed_chain_link_sig(tmp_path):
     child = attenuate(cap, priv, aid, aid2, [])
     # Corrupt the chain link signature
     child.delegation_chain[0].sig = "###bad###"
-    result = verify_capability(child, aid2, pub, {aid: pub, aid2: pub2})
+    result = verify_capability(child, aid2, pub, {aid: pub, aid2: pub2}, root=cap)
     assert result.valid is False
 
 
