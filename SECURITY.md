@@ -10,7 +10,7 @@ PACT Passport is a trust protocol. Vulnerabilities in the implementation, the wi
 | 0.7.x   | Yes       | Previous stable. v0.7 `holder_proof` form is in the §18.7 90-day deprecation window. |
 | < 0.7   | No        | Module rename (`pact` → `pact_passport`) and Bug 11 (P_BIND) only fixed from v0.7+. |
 
-The wire spec at `spec/PACT_v1.md` (v1.4.0-draft) is normative. The reference implementation in `src/pact_passport/` is expected to match it; mismatches between the two are themselves in scope. Spec §20 (Security Considerations) is the authoritative threat-model statement.
+The wire spec at `spec/PACT_v1.md` (v1.5.0-draft) is normative. The reference implementation in `src/pact_passport/` is expected to match it; mismatches between the two are themselves in scope. Spec §20 (Security Considerations) is the authoritative threat-model statement.
 
 ## Reporting a vulnerability
 

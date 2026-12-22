@@ -252,7 +252,7 @@ def test_b1_rogue_delegator_action_forgery_rejected(n_hops, capsys):
     sig = crypto.sign(canonical_json(forged.signable_dict()), delegator_priv)
     forged.signature = base64.b64encode(sig).decode("ascii")
 
-    result = verify_capability(forged, new_holder_id, agents[0][1], known_keys)
+    result = verify_capability(forged, new_holder_id, agents[0][1], known_keys, root=caps[0])
     print(
         f"\n[B1-iv N={n_hops}] rogue action forgery: valid={result.valid} "
         f"reason={result.reason}"
@@ -292,7 +292,7 @@ def test_b1_rogue_delegator_caveat_stripping_rejected(n_hops, capsys):
     sig = crypto.sign(canonical_json(forged.signable_dict()), delegator_priv)
     forged.signature = base64.b64encode(sig).decode("ascii")
 
-    result = verify_capability(forged, new_holder_id, agents[0][1], known_keys)
+    result = verify_capability(forged, new_holder_id, agents[0][1], known_keys, root=caps[0])
     print(
         f"\n[B1-v N={n_hops}] rogue caveat-stripping: valid={result.valid} "
         f"reason={result.reason}"

@@ -11,7 +11,6 @@ import base64
 import binascii
 import logging
 import uuid
-import warnings
 from datetime import datetime, UTC
 from dataclasses import dataclass, field
 
@@ -62,16 +61,25 @@ class DelegationLink:
     divergence; mechanism follows Macaroons §III (Birgisson et al.
     NDSS 2014) ported to PACT's Ed25519 chain.
 
-    Migration: v1.3 verifier accepts pre-v1.3 links (no ``action_at_step``
-    / ``caveats_at_step``) at K=2 with a DeprecationWarning, falling
-    back to v1.2 parent_cap_id-only behavior. v1.4 will reject any
-    chain link lacking the new fields.
+    v0.9 (spec v1.5) adds ``child_cap_id`` and ``holder_at_step``: the
+    link also signs WHICH cap it created and WHO received it. Together
+    with root anchoring in the verifier (the first link's parent must be
+    a root cap this issuer signed, and each later link must be signed by
+    the previous step's holder over the previous step's child), this
+    closes Bug 12: chains were checked only against each other, never
+    against an issued root, so a peer with no grant could forge a
+    delegated cap the issuer accepted.
+
+    Migration: v1.5 verifiers reject any link lacking the v1.5 fields
+    (fail closed; there is no safe fallback, see spec §21).
     """
     from_agent: str
     sig: str  # base64-encoded
     parent_cap_id: str | None = None
     action_at_step: str | None = None
     caveats_at_step: list[Caveat] | None = None
+    child_cap_id: str | None = None
+    holder_at_step: str | None = None
 
     def to_dict(self) -> dict:
         d: dict = {"from": self.from_agent, "sig": self.sig}
@@ -81,7 +89,21 @@ class DelegationLink:
             d["action_at_step"] = self.action_at_step
         if self.caveats_at_step is not None:
             d["caveats_at_step"] = [c.to_dict() for c in self.caveats_at_step]
+        if self.child_cap_id is not None:
+            d["child_cap_id"] = self.child_cap_id
+        if self.holder_at_step is not None:
+            d["holder_at_step"] = self.holder_at_step
         return d
+
+    def signed_payload(self) -> bytes:
+        """Canonical bytes a v1.5 link signs (spec §21.1)."""
+        return canonical_json({
+            "parent_cap_id": self.parent_cap_id,
+            "child_cap_id": self.child_cap_id,
+            "holder_at_step": self.holder_at_step,
+            "action_at_step": self.action_at_step,
+            "caveats_at_step": [c.to_dict() for c in (self.caveats_at_step or [])],
+        })
 
     @classmethod
     def from_dict(cls, d: dict) -> DelegationLink:
@@ -94,6 +116,8 @@ class DelegationLink:
             parent_cap_id=d.get("parent_cap_id"),
             action_at_step=d.get("action_at_step"),
             caveats_at_step=caveats_at_step,
+            child_cap_id=d.get("child_cap_id"),
+            holder_at_step=d.get("holder_at_step"),
         )
 
 
@@ -302,22 +326,23 @@ def attenuate(
     # snapshot so the verifier can walk the chain re-deriving expected
     # values at each hop. parent_cap_id (v1.2, closes Bug 6) is still
     # part of the signed payload.
-    link_payload = canonical_json({
-        "parent_cap_id": parent.cap_id,
-        "action_at_step": parent.action,
-        "caveats_at_step": [c.to_dict() for c in all_caveats],
-    })
-    chain_sig = crypto.sign(link_payload, delegator_private_key)
-    chain.append(DelegationLink(
+    # v1.5 (Bug 12): the link also binds the child's cap_id and holder,
+    # so the verifier can walk parent -> child -> holder from the root.
+    child_cap_id = str(uuid.uuid4())
+    link = DelegationLink(
         from_agent=delegator_id,
-        sig=base64.b64encode(chain_sig).decode("ascii"),
+        sig="",
         parent_cap_id=parent.cap_id,
         action_at_step=parent.action,
         caveats_at_step=all_caveats,
-    ))
+        child_cap_id=child_cap_id,
+        holder_at_step=new_holder_id,
+    )
+    link.sig = base64.b64encode(crypto.sign(link.signed_payload(), delegator_private_key)).decode("ascii")
+    chain.append(link)
 
     child = CapabilityToken(
-        cap_id=str(uuid.uuid4()),
+        cap_id=child_cap_id,
         issuer=parent.issuer,  # root issuer stays the same
         holder=new_holder_id,
         action=parent.action,
@@ -339,11 +364,39 @@ class CapabilityResult:
     reason: str | None = None
 
 
+def _caveat_set(caveats: list[Caveat]) -> frozenset:
+    return frozenset((c.restrict, _canonical_caveat_value(c.value)) for c in caveats)
+
+
+def _check_root(
+    root: CapabilityToken | None, token: CapabilityToken, issuer_public_key: bytes
+) -> CapabilityResult | None:
+    """Return a failure if ``root`` is not a valid anchor for ``token`` (spec §21.2)."""
+    if root is None:
+        return CapabilityResult(
+            False,
+            "Delegated capability is not anchored: no root capability issued by this agent",
+        )
+    if root.delegation_chain or root.parent:
+        return CapabilityResult(False, "Anchor is not a root capability")
+    if root.issuer != token.issuer:
+        return CapabilityResult(False, "Root capability has a different issuer")
+    if root.visa:
+        return CapabilityResult(False, "Visas are non-delegable")
+    if root.revoked:
+        return CapabilityResult(False, "Root capability has been revoked")
+    if not crypto.verify(canonical_json(root.signable_dict()), base64.b64decode(root.signature),
+                         issuer_public_key):
+        return CapabilityResult(False, "Root capability signature does not verify against the issuer")
+    return None
+
+
 def verify_capability(
     token: CapabilityToken,
     expected_holder: str,
     issuer_public_key: bytes,
     known_keys: dict[str, bytes] | None = None,
+    root: CapabilityToken | None = None,
 ) -> CapabilityResult:
     """Verify a capability token.
 
@@ -359,9 +412,12 @@ def verify_capability(
         expected_holder: The agent_id that should be the holder.
         issuer_public_key: Public key of the root issuer.
         known_keys: Optional dict of agent_id → public_key for chain verification.
+        root: For a delegated token, the root capability (no chain) this
+            issuer signed and the chain must start from (spec §21.2). Required
+            for delegated tokens; without it they fail closed.
     """
     try:
-        return _verify_capability_inner(token, expected_holder, issuer_public_key, known_keys)
+        return _verify_capability_inner(token, expected_holder, issuer_public_key, known_keys, root)
     except (binascii.Error, ValueError) as e:
         # Malformed base64 in token.signature, link.sig, or malformed
         # ISO timestamp in expires caveat. Pre-v0.5.3 these crashed the
@@ -374,6 +430,7 @@ def _verify_capability_inner(
     expected_holder: str,
     issuer_public_key: bytes,
     known_keys: dict[str, bytes] | None,
+    root: CapabilityToken | None = None,
 ) -> CapabilityResult:
     # Check revoked
     if token.revoked:
@@ -418,130 +475,80 @@ def _verify_capability_inner(
         if not crypto.verify(signable, sig_bytes, issuer_public_key):
             return CapabilityResult(False, "Invalid signature on capability token")
 
-    # Verify every delegation chain link. Same fail-closed rule applies:
-    # any link whose key is unknown invalidates the cap. The verifier
-    # cannot trust links it cannot check. (ABL_CHAIN short-circuited
-    # earlier at the function entry, so we get here only when chain
-    # validation is in effect.)
-    if token.delegation_chain and token.parent:
+    # Verify the delegation chain, anchored to the root (spec §21.2, Bug 12).
+    # Every delegated token must start at a root cap this issuer signed,
+    # and each step must be signed by the previous step's holder over the
+    # previous step's child. Without the anchor, chains were only checked
+    # against each other, so a peer could forge a whole chain with its own
+    # key. (ABL_CHAIN short-circuited earlier at the function entry.)
+    if token.delegation_chain:
         if not known_keys:
             return CapabilityResult(False, "Cannot verify chain: known_keys not provided")
+        bad_root = _check_root(root, token, issuer_public_key)
+        if bad_root is not None:
+            return bad_root
 
-        # v1.3 (Bug 9 closure): walk the chain re-deriving expected
-        # (action, caveats) at each hop. Track the running state from
-        # the root forward; any divergence is a rogue-delegator
-        # forgery. v1.2 chains (parent_cap_id only) and pre-v1.2
-        # chains (neither) take the legacy verification paths with
-        # DeprecationWarnings.
-        running_action: str | None = None
-        running_caveats: frozenset = frozenset()
-        chain_has_v13_link = False
-        chain_has_pre_v13_link = False
-        chain_has_pre_v12_link = False
-
+        running_action = root.action
+        running_caveats = _caveat_set(root.caveats)
+        expected_parent = root.cap_id
+        expected_from = root.holder
         for i, link in enumerate(token.delegation_chain):
+            if None in (link.parent_cap_id, link.action_at_step, link.caveats_at_step,
+                        link.child_cap_id, link.holder_at_step):
+                return CapabilityResult(
+                    False,
+                    f"Chain link {i} lacks v1.5 fields (parent_cap_id, child_cap_id, "
+                    f"holder_at_step, action_at_step, caveats_at_step); rejected",
+                )
+            if link.parent_cap_id != expected_parent:
+                return CapabilityResult(
+                    False,
+                    f"Chain step {i} names parent {link.parent_cap_id[:24]}..., "
+                    f"expected {expected_parent[:24]}...",
+                )
+            if link.from_agent != expected_from:
+                return CapabilityResult(
+                    False,
+                    f"Chain step {i} signed by {link.from_agent[:24]}..., "
+                    f"but the parent's holder is {expected_from[:24]}...",
+                )
             if link.from_agent not in known_keys:
                 return CapabilityResult(
                     False,
                     f"Cannot verify chain link: missing key for {link.from_agent[:24]}...",
                 )
-            link_sig = base64.b64decode(link.sig)
-            link_key = known_keys[link.from_agent]
-
-            if (
-                link.parent_cap_id is not None
-                and link.action_at_step is not None
-                and link.caveats_at_step is not None
-            ):
-                # v1.3+ link: signature is over the full canonical
-                # payload binding parent_cap_id + action + caveats.
-                chain_has_v13_link = True
-                link_payload = canonical_json({
-                    "parent_cap_id": link.parent_cap_id,
-                    "action_at_step": link.action_at_step,
-                    "caveats_at_step": [c.to_dict() for c in link.caveats_at_step],
-                })
-                if not crypto.verify(link_payload, link_sig, link_key):
-                    return CapabilityResult(False, f"Invalid delegation chain link from {link.from_agent}")
-
-                # Action preservation: every link records the same action
-                if running_action is None:
-                    running_action = link.action_at_step
-                elif link.action_at_step != running_action:
-                    return CapabilityResult(
-                        False,
-                        f"Action mutated at chain step {i}: "
-                        f"{running_action!r} -> {link.action_at_step!r}",
-                    )
-
-                # Caveat append-only: cumulative caveat set at this
-                # step MUST be a superset of the previous step's
-                cur_set = frozenset(
-                    (c.restrict, _canonical_caveat_value(c.value))
-                    for c in link.caveats_at_step
-                )
-                if not cur_set >= running_caveats:
-                    missing = running_caveats - cur_set
-                    return CapabilityResult(
-                        False,
-                        f"Caveats stripped at chain step {i}: missing {missing}",
-                    )
-                running_caveats = cur_set
-            elif link.parent_cap_id is not None:
-                # v1.2 link: signature is over parent_cap_id only.
-                # Verifier cannot re-derive action / caveats from
-                # this link. v1.3 fallback with DeprecationWarning.
-                chain_has_pre_v13_link = True
-                if not crypto.verify(link.parent_cap_id.encode(), link_sig, link_key):
-                    return CapabilityResult(False, f"Invalid delegation chain link from {link.from_agent}")
-            else:
-                # Pre-v1.2 link: no parent_cap_id. Fall back to
-                # token.parent (correct only at K=2). v1.2's existing
-                # legacy path.
-                chain_has_pre_v12_link = True
-                if not crypto.verify(token.parent.encode(), link_sig, link_key):
-                    return CapabilityResult(False, f"Invalid delegation chain link from {link.from_agent}")
-
-        if chain_has_pre_v12_link:
-            warnings.warn(
-                "Capability chain link lacks parent_cap_id; "
-                "pre-v1.2 format, deprecated for removal in v1.4",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        if chain_has_pre_v13_link:
-            warnings.warn(
-                "Capability chain link lacks action_at_step / "
-                "caveats_at_step; pre-v1.3 format, deprecated for "
-                "removal in v1.4. Action and caveat re-derivation "
-                "cannot be enforced for this chain.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-
-        # v1.3 final-token consistency: if any link in the chain
-        # carries the new fields, the leaf token's (action, caveats)
-        # MUST match the last v1.3 link's recorded values. This is
-        # the check that catches a rogue delegator mutating the
-        # final cap dict after attenuate(): the chain remembers the
-        # legitimate values; the final cap has to match.
-        if chain_has_v13_link and not chain_has_pre_v13_link:
-            if running_action is not None and token.action != running_action:
+            if not crypto.verify(link.signed_payload(), base64.b64decode(link.sig),
+                                 known_keys[link.from_agent]):
+                return CapabilityResult(False, f"Invalid delegation chain link from {link.from_agent}")
+            if link.action_at_step != running_action:
                 return CapabilityResult(
                     False,
-                    f"Final cap action mismatches chain: "
-                    f"{token.action!r} != {running_action!r}",
+                    f"Action mutated at chain step {i}: "
+                    f"{running_action!r} -> {link.action_at_step!r}",
                 )
-            final_caveats = frozenset(
-                (c.restrict, _canonical_caveat_value(c.value))
-                for c in token.caveats
-            )
-            if final_caveats != running_caveats:
-                difference = final_caveats ^ running_caveats
+            cur_set = _caveat_set(link.caveats_at_step)
+            if not cur_set >= running_caveats:
                 return CapabilityResult(
                     False,
-                    f"Final cap caveats mismatch chain: difference={difference}",
+                    f"Caveats stripped at chain step {i}: missing {running_caveats - cur_set}",
                 )
+            running_caveats = cur_set
+            expected_parent = link.child_cap_id
+            expected_from = link.holder_at_step
+
+        last = token.delegation_chain[-1]
+        if (token.cap_id != last.child_cap_id or token.holder != last.holder_at_step
+                or token.parent != last.parent_cap_id):
+            return CapabilityResult(False, "Final cap does not match the last chain step (cap_id, holder or parent)")
+        if token.action != running_action:
+            return CapabilityResult(
+                False, f"Final cap action mismatches chain: {token.action!r} != {running_action!r}"
+            )
+        final_caveats = _caveat_set(token.caveats)
+        if final_caveats != running_caveats:
+            return CapabilityResult(
+                False, f"Final cap caveats mismatch chain: difference={final_caveats ^ running_caveats}"
+            )
 
     # Check caveats
     now = datetime.now(UTC)

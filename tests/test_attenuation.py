@@ -139,7 +139,7 @@ def test_verify_attenuated_with_known_keys(three_agents):
     ])
 
     known_keys = {a["id"]: a["pub"], b["id"]: b["pub"], c["id"]: c["pub"]}
-    result = verify_capability(child, c["id"], a["pub"], known_keys=known_keys)
+    result = verify_capability(child, c["id"], a["pub"], known_keys=known_keys, root=root)
     assert result.valid
 
 

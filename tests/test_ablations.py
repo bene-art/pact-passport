@@ -334,15 +334,15 @@ def _make_three_agents():
 
 
 def _make_attenuated_cap():
-    """Return (alice, bob, carol, child_cap) where carol holds an attenuated
-    cap delegated from Alice through Bob."""
+    """Return (alice, bob, carol, child_cap, root) where carol holds an
+    attenuated cap delegated from Alice through Bob."""
     alice, bob, carol = _make_three_agents()
     root = issue_capability(
         issuer_private_key=alice["priv"], issuer_id=alice["agent_id"],
         holder_id=bob["agent_id"], action="ping",
     )
     child = attenuate(root, bob["priv"], bob["agent_id"], carol["agent_id"], [])
-    return alice, bob, carol, child
+    return alice, bob, carol, child, root
 
 
 def test_abl_chain_off_rejects_when_delegator_key_missing(monkeypatch):
@@ -350,10 +350,10 @@ def test_abl_chain_off_rejects_when_delegator_key_missing(monkeypatch):
     delegator key is missing from known_keys. The v1.3 chain walk requires
     every link's key (fail-closed per Bug 5)."""
     monkeypatch.setattr(_ablations, "ABL_CHAIN", False)
-    alice, bob, carol, child = _make_attenuated_cap()
+    alice, bob, carol, child, root = _make_attenuated_cap()
     # Bob's key intentionally omitted from known_keys.
     known_keys = {alice["agent_id"]: alice["pub"]}
-    result = verify_capability(child, carol["agent_id"], alice["pub"], known_keys)
+    result = verify_capability(child, carol["agent_id"], alice["pub"], known_keys, root=root)
     assert result.valid is False, result.reason
     assert "delegator" in (result.reason or "").lower() or "chain" in (result.reason or "").lower()
 
@@ -363,11 +363,11 @@ def test_abl_chain_on_accepts_chain_without_keys(monkeypatch, caplog):
     no per-link signature verification, no action/caveat re-derivation.
     Predicted newly-passing attack: rogue-delegator (A5)."""
     monkeypatch.setattr(_ablations, "ABL_CHAIN", True)
-    alice, bob, carol, child = _make_attenuated_cap()
+    alice, bob, carol, child, root = _make_attenuated_cap()
     known_keys = {alice["agent_id"]: alice["pub"]}  # Bob's key STILL missing.
 
     with caplog.at_level(logging.WARNING, logger="pact_passport.capability"):
-        result = verify_capability(child, carol["agent_id"], alice["pub"], known_keys)
+        result = verify_capability(child, carol["agent_id"], alice["pub"], known_keys, root=root)
 
     assert result.valid is True, f"ABL_CHAIN must accept; got: {result.reason}"
     warnings = [r for r in caplog.records if "ABL_CHAIN active" in r.message]

@@ -235,7 +235,7 @@ def test_chain_verification_fails_closed_on_missing_key():
     # Verifier WITHOUT B's key — B is the claimed delegator, but verifier
     # has never met B. Pre-v0.2 this silently passes.
     known_keys_no_b = {id_a: pub_a, id_eve: pub_eve}
-    result = verify_capability(forged, id_eve, pub_a, known_keys_no_b)
+    result = verify_capability(forged, id_eve, pub_a, known_keys_no_b, root=root)
 
     assert not result.valid, (
         f"forged chain with missing delegator key must be rejected: {result.reason}"
@@ -259,5 +259,5 @@ def test_chain_verification_passes_with_all_keys_present():
     child = attenuate(root, priv_b, id_b, id_c, [Caveat("max_invocations", 5)])
 
     known_keys = {id_a: pub_a, id_b: pub_b, id_c: pub_c}
-    result = verify_capability(child, id_c, pub_a, known_keys)
+    result = verify_capability(child, id_c, pub_a, known_keys, root=root)
     assert result.valid, f"legit chain should verify: {result.reason}"

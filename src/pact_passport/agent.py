@@ -805,8 +805,22 @@ class PACTAgent:
             )
 
         # For chain verification, gather pubkeys from peer cache.
+        # Bug 12 (spec §21.2): a delegated cap must be anchored to a root cap
+        # this agent issued and still holds in its store.
+        root_token = None
+        if token.delegation_chain:
+            root_id = token.delegation_chain[0].parent_cap_id
+            root_dict = self._store.load_capability(self.name, root_id) if root_id else None
+            if not root_dict:
+                return self._dispatch_err(
+                    ctx, "capability_invalid",
+                    "delegated capability is not anchored to a capability this agent issued",
+                )
+            root_token = CapabilityToken.from_dict(root_dict)
+
         known_keys = self._build_known_keys_for_chain(ctx.identity, cap_dict)
-        result = verify_capability(token, msg.from_agent, ctx.identity.public_key, known_keys)
+        result = verify_capability(token, msg.from_agent, ctx.identity.public_key, known_keys,
+                                   root=root_token)
         if not result.valid:
             return self._dispatch_err(ctx, "capability_invalid", result.reason)
 
